@@ -32,31 +32,94 @@ export interface RouteResult {
 const BROUTER_PROFILES: { profile: string; altIdx: number; label: string }[] = [
   { profile: "fastbike", altIdx: 0, label: "Fastest" },
   { profile: "trekking", altIdx: 0, label: "Balanced" },
-  { profile: "trekking", altIdx: 1, label: "Fewest Lights" },
+  { profile: "trekking", altIdx: 1, label: "Alternative" },
 ];
 
+const ROUTING_ATTEMPTS = 3;
+
+/** An error with a short message for the user and technical details to copy into a bug report */
+export class RequestError extends Error {
+  constructor(message: string, readonly details: string, readonly retryable = false) {
+    super(message);
+    this.name = "RequestError";
+  }
+}
+
+/** Build a RequestError from a failed request. `status` is null if no response arrived. */
+function requestError(what: string, url: string, status: number | null, body: string, attempts: number) {
+  // The public BRouter server answers 400 when it stops a calculation because it is overloaded
+  const busy = status === 429 || (status ?? 0) >= 500 || body.includes("thread-priority-watchdog");
+  const reason = busy ? "server is busy" : status === null ? "network error" : `HTTP ${status}`;
+  const response = body.trim().slice(0, 300) || "(empty)";
+  const details = [
+    `${what} failed after ${attempts} attempt(s)`,
+    `Status: ${status ?? "no response"}`,
+    `Response: ${response}`,
+    `URL: ${url}`,
+  ].join("\n");
+  return new RequestError(`${what} failed: ${reason}`, details, busy || status === null);
+}
+
+async function fetchRoute(
+  url: string,
+  label: string,
+  retryDelayMs: number
+): Promise<RouteResult> {
+  for (let attempt = 1; ; attempt++) {
+    let status: number | null = null;
+    let body = "";
+    try {
+      const res = await fetch(url);
+      status = res.status;
+      if (res.ok) {
+        const geojson = await res.json() as FeatureCollection;
+        const props = (geojson.features[0]?.properties || {}) as Record<string, number>;
+        const distance = (props["track-length"] || 0) / 1000;
+        const time = (props["total-time"] || 0) / 60;
+        const ascend = (props["filtered ascend"] || 0) as number;
+        const descend = (props["filtered descend"] || 0) as number;
+        const geometry = geojson.features[0]?.geometry as LineString;
+        const coordinates = (geometry?.coordinates || []) as [number, number][];
+        return { label, geojson, distance, time, ascend, descend, coordinates };
+      }
+      body = await res.text();
+    } catch (e) {
+      body = String(e);
+    }
+
+    const error = requestError(`Routing (${label})`, url, status, body, attempt);
+    if (!error.retryable || attempt >= ROUTING_ATTEMPTS) throw error;
+    await sleep(retryDelayMs * attempt);
+  }
+}
+
+/**
+ * Fetch the route variants one after another, to go easy on the public BRouter server.
+ * Variants that fail are reported through `onFailure`; throws only if all of them fail.
+ */
 export async function fetchRoutes(
   startLat: number,
   startLon: number,
   endLat: number,
-  endLon: number
+  endLon: number,
+  { onFailure, retryDelayMs = 2000 }: { onFailure?: (error: RequestError) => void; retryDelayMs?: number } = {}
 ): Promise<RouteResult[]> {
-  const results = await Promise.all(
-    BROUTER_PROFILES.map(async ({ profile, altIdx, label }) => {
-      const url = `https://brouter.de/brouter?lonlats=${startLon},${startLat}|${endLon},${endLat}&profile=${profile}&alternativeidx=${altIdx}&format=geojson`;
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`Routing failed for ${label}`);
-      const geojson = await res.json() as FeatureCollection;
-      const props = (geojson.features[0]?.properties || {}) as Record<string, number>;
-      const distance = (props["track-length"] || 0) / 1000;
-      const time = (props["total-time"] || 0) / 60;
-      const ascend = (props["filtered ascend"] || 0) as number;
-      const descend = (props["filtered descend"] || 0) as number;
-      const geometry = geojson.features[0]?.geometry as LineString;
-      const coordinates = (geometry?.coordinates || []) as [number, number][];
-      return { label, geojson, distance, time, ascend, descend, coordinates };
-    })
-  );
+  const results: RouteResult[] = [];
+  const failures: RequestError[] = [];
+
+  for (const { profile, altIdx, label } of BROUTER_PROFILES) {
+    const url = `https://brouter.de/brouter?lonlats=${startLon},${startLat}|${endLon},${endLat}&profile=${profile}&alternativeidx=${altIdx}&format=geojson`;
+    try {
+      results.push(await fetchRoute(url, label, retryDelayMs));
+    } catch (e) {
+      failures.push(e as RequestError);
+    }
+  }
+
+  if (results.length === 0) {
+    throw new RequestError(failures[0].message, failures.map((f) => f.details).join("\n\n"));
+  }
+  failures.forEach((f) => onFailure?.(f));
   return results;
 }
 
@@ -116,13 +179,25 @@ export function mergeBoundingBoxes(boxes: BoundingBox[]): BoundingBox {
 export async function fetchTrafficSignalsInBoundingBox(bbox: BoundingBox): Promise<TrafficLight[]> {
   const query = `[out:json];node["highway"="traffic_signals"](${bbox.south},${bbox.west},${bbox.north},${bbox.east});out body;`;
 
+  let lastFailure = { url: "", status: null as number | null, body: "", attempts: 0 };
+
   for (const endpoint of OVERPASS_ENDPOINTS) {
     for (let attempt = 0; attempt < 3; attempt++) {
-      const res = await fetch(`${endpoint}?data=${encodeURIComponent(query)}`);
+      const url = `${endpoint}?data=${encodeURIComponent(query)}`;
+      const attempts = lastFailure.attempts + 1;
+      let res: Response;
+      try {
+        res = await fetch(url);
+      } catch (e) {
+        lastFailure = { url, status: null, body: String(e), attempts };
+        break; // unreachable or blocked: try the next endpoint
+      }
       if (res.ok) {
         const data = await res.json();
         return (data.elements || []).map((e: { lat: number; lon: number }) => ({ lat: e.lat, lon: e.lon }));
       }
+
+      lastFailure = { url, status: res.status, body: await res.text().catch(() => ""), attempts };
 
       if (res.status === 429 || res.status >= 500) {
         await sleep(2500 * (attempt + 1));
@@ -133,7 +208,8 @@ export async function fetchTrafficSignalsInBoundingBox(bbox: BoundingBox): Promi
     }
   }
 
-  throw new Error("Overpass query failed (rate limited). Please try again in a moment.");
+  const { url, status, body, attempts } = lastFailure;
+  throw requestError("Traffic light lookup (Overpass)", url, status, body, attempts);
 }
 
 /** Cluster nearby signals into intersections (within `clusterRadius` meters) */
