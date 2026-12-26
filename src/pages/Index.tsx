@@ -3,7 +3,8 @@ import { useSearchParams } from "react-router-dom";
 import Sidebar, { RouteData } from "@/components/Sidebar";
 import MapView, { MapViewHandle } from "@/components/MapView";
 import LocationButton, { LocationState } from "@/components/LocationButton";
-import { fetchRoutes, countTrafficLightsFromSignals, getRouteBoundingBox, mergeBoundingBoxes, fetchTrafficSignalsInBoundingBox } from "@/lib/api";
+import { fetchRoutes, countTrafficLightsFromSignals, getRouteBoundingBox, mergeBoundingBoxes, fetchTrafficSignalsInBoundingBox, RequestError } from "@/lib/api";
+import { formatErrorReport } from "@/lib/errorReport";
 import { exportRouteAsGpx } from "@/lib/exportGpx";
 import type { LoadingStep } from "@/components/LoadingProgress";
 import { reverseGeocode } from "@/lib/reverseGeocode";
@@ -17,6 +18,7 @@ const Index = () => {
   const [routes, setRoutes] = useState<RouteData[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorDetails, setErrorDetails] = useState<string | null>(null);
   const [activeRouteIndex, setActiveRouteIndex] = useState<number | null>(null);
   const [trackingActive, setTrackingActive] = useState(false);
   const [loadingSteps, setLoadingSteps] = useState<LoadingStep[]>([]);
@@ -43,6 +45,7 @@ const Index = () => {
     async (startLat: number, startLon: number, endLat: number, endLon: number) => {
       setLoading(true);
       setError(null);
+      setErrorDetails(null);
       setRoutes([]);
       setActiveRouteIndex(null);
       mapRef.current?.clearAll();
@@ -61,7 +64,10 @@ const Index = () => {
       let stepStart = Date.now();
 
       try {
-        const rawRoutes = await fetchRoutes(startLat, startLon, endLat, endLon);
+        const failures: RequestError[] = [];
+        const rawRoutes = await fetchRoutes(startLat, startLon, endLat, endLon, {
+          onFailure: (failure) => failures.push(failure),
+        });
         t[0] = Date.now() - stepStart;
         stepStart = Date.now();
         setLoadingSteps(makeSteps(1, t));
@@ -74,10 +80,9 @@ const Index = () => {
         stepStart = Date.now();
         setLoadingSteps(makeSteps(2, t));
 
-        const baseLabels = ["Fastest", "Balanced", "Alternative"];
-        const withLightsRaw = rawRoutes.map((r, i) => {
+        const withLightsRaw = rawRoutes.map((r) => {
           const { count, lights } = countTrafficLightsFromSignals(r.coordinates, allSignals);
-          return { label: baseLabels[i], lightCount: count, time: r.time, distance: r.distance, ascend: r.ascend, descend: r.descend, geojson: r.geojson, coordinates: r.coordinates, lights };
+          return { label: r.label, lightCount: count, time: r.time, distance: r.distance, ascend: r.ascend, descend: r.descend, geojson: r.geojson, coordinates: r.coordinates, lights };
         });
         t[2] = Date.now() - stepStart;
         setLoadingSteps(makeSteps(3, t));
@@ -89,13 +94,20 @@ const Index = () => {
         }));
 
         setRoutes(withLights);
+        if (failures.length > 0) {
+          setError(`Showing ${withLights.length} of ${withLights.length + failures.length} routes. ${failures.map((f) => f.message).join(". ")}`);
+          setErrorDetails(formatErrorReport(failures.map((f) => f.details).join("\n\n")));
+        }
         selectRoute(withLights, fewestIdx);
         if (isMobile) setSidebarOpen(false);
 
         // Update URL with route params
         updateUrlParams(startLat, startLon, endLat, endLon);
       } catch (e: unknown) {
-        setError(e instanceof Error ? e.message : "Something went wrong. Please try again.");
+        const message = e instanceof Error ? e.message : "Something went wrong. Please try again.";
+        const details = e instanceof RequestError ? e.details : (e instanceof Error && e.stack) || String(e);
+        setError(message);
+        setErrorDetails(formatErrorReport(`${message}\n\n${details}`));
       } finally {
         setLoading(false);
         setLoadingSteps([]);
@@ -128,6 +140,7 @@ const Index = () => {
     setRoutes([]);
     setActiveRouteIndex(null);
     setError(null);
+    setErrorDetails(null);
     mapRef.current?.clearAll();
     mapRef.current?.removeUserLocation();
     setTrackingActive(false);
@@ -267,6 +280,7 @@ const Index = () => {
           routes={routes}
           loading={loading}
           error={error}
+          errorDetails={errorDetails}
           activeRouteIndex={activeRouteIndex}
           onSelectRoute={handleSelectRoute}
           onHoverRoute={handleHoverRoute}

@@ -3,6 +3,7 @@ import { version } from "../../package.json";
 import AddressInput from "./AddressInput";
 import RouteCard from "./RouteCard";
 import LoadingProgress from "./LoadingProgress";
+import ErrorNotice from "./ErrorNotice";
 import type { LoadingStep } from "./LoadingProgress";
 import type { NominatimResult } from "@/lib/api";
 import type { FeatureCollection } from "geojson";
@@ -25,6 +26,7 @@ interface SidebarProps {
   routes: RouteData[];
   loading: boolean;
   error: string | null;
+  errorDetails?: string | null;
   activeRouteIndex: number | null;
   onSelectRoute: (index: number) => void;
   onHoverRoute: (index: number | null) => void;
@@ -50,6 +52,7 @@ export default function Sidebar({
   routes,
   loading,
   error,
+  errorDetails,
   activeRouteIndex,
   onSelectRoute,
   onHoverRoute,
@@ -157,11 +160,7 @@ export default function Sidebar({
         <LoadingProgress steps={loadingSteps} />
       )}
 
-      {error && (
-        <div className="mx-5 rounded-lg bg-destructive/10 text-destructive text-xs p-3">
-          {error}
-        </div>
-      )}
+      {error && <ErrorNotice message={error} details={errorDetails} />}
 
       {!loading && routes.length > 0 && (
         <div className="p-5 flex flex-col gap-3">
